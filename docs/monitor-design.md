@@ -1,6 +1,14 @@
 # gdbrpc GDB 健康监控（gdbrpc-monitor）设计文档
 
-> **状态**：设计定稿（未实施）。
+> **状态**：已实施（P1–P6 全部落地，`gdbrpc/monitor/` + server 5 处挂钩 + `gdbrpc-monitor` CLI）。
+>
+> **实施记录（与原设计的偏差）**：
+>
+> 1. **client 串包修复强于原方案**（§11.1 前置项）：原方案"消费处按 tag 校验丢弃"，实施为**按 tag 路由到每请求独立信箱**（`client._mailboxes`）——同时消除了并发调用下无超时也会串包的问题；`tag=0` 保留为全局帧（断连唤醒、版本不匹配广播）；迟到帧停入 `_response` 供诊断，不会到达任何调用者。
+> 2. **pid 复用防护改为 `proc_start_time`**（§7.1）：emitter 启动时把 `/proc/<pid>/stat` 的 starttime 换算成 epoch 记入 live.json，reader 与清理逻辑直接精确比对。原文用 `emitter.start_time`（emitter 启动墙钟）比对会误判——同一进程里晚启动的 emitter、或任何运行超过容差的进程都会撞上。
+> 3. **stop() 的目录清理延迟 5s**（§6.3）：先写 `stopped: true`，延迟删除目录，保证轮询型 reader 能读到 stopped 标记；目录已删但 pid 存活时 reader 报 `monitor_stopped` 而非"已退出"。
+> 4. **reports 扫描与增量 API 分离**：`assess()` 内部全量扫 reports.jsonl，增量偏移只暴露给消费者 API `reports(since=...)`（§11）。
+> 5. **网络腿未计量**（§1 措辞 vs 实际）：排队积压/命令慢正面归因；网络慢靠排除法 + client/server 日志时间戳对齐兜底；envelope 时间戳仍留在 §14。
 >
 > **范围**：回答"GDB 卡住了，到底卡在什么上面"——排队积压、命令本身慢（任意类型：转储 / 符号解析 / 批量查询 / 脚本 / shell 子进程）、还是主线程不吐 GIL。**不针对单一命令类型特化**：GDB 内只搬运事实，业务归属全部由 reader 侧可配置规则表给出。
 
