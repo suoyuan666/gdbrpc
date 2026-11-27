@@ -71,6 +71,12 @@ class Client:
         self._response_waiters = 0
         self._pending_requests: Dict[int, Request] = {}
         self._pending_callbacks: Dict[int, PostRequest] = {}
+        # Per-tag result mailboxes. The legacy single FIFO (_response) was
+        # consumed in arrival order, so the late response of a timed-out
+        # request was handed to the next call() as its own result (cross-
+        # request response mixing). Responses are now routed to the mailbox
+        # of their tag; _response only receives unrouted (stale) frames.
+        self._mailboxes: Dict[int, queue.Queue] = {}
         self._request_lock = threading.Lock()
 
         self._logger, self._human_logger = setup_file_logging(
@@ -133,93 +139,7 @@ class Client:
         try:
             while self._connected:
                 data_bytes = socket_recv(socket)
-                data: Tuple[Response, PacketStatus] = pickle.loads(data_bytes)
-                response, status = data
-
-                with self._request_lock:
-                    request = self._pending_requests.get(response.tag)
-                    callback = self._pending_callbacks.get(response.tag)
-
-                if request is not None:
-                    self._log_event(
-                        EventType.TRANSPORT_RECV_LEN,
-                        request,
-                        bytes=FRAME_HEADER_SIZE,
-                        frame_bytes=len(data_bytes),
-                        source=format_endpoint((self._host, self._port)),
-                    )
-                    self._log_event(
-                        EventType.TRANSPORT_RECV_BODY,
-                        request,
-                        bytes=len(data_bytes),
-                        source=format_endpoint((self._host, self._port)),
-                    )
-
-                if status == PacketStatus.PYTHON_VERSION_MISMATCH:
-                    response.payload += f"\nclient python version: {sys.version}"
-                    self._response.put(response)
-                    self._log_event(
-                        EventType.RECV,
-                        request,
-                        stage="error",
-                        status="python_version_mismatch",
-                        payload=self._payload_text(response.payload),
-                        payload_full=self._payload_text(response.payload, limit=None),
-                    )
-                    continue
-
-                if status == PacketStatus.HAS_CALLBACK and request is not None:
-                    assert isinstance(callback, PostRequest)
-
-                    try:
-                        if isinstance(response.payload, RemoteError):
-                            callback.error = response.payload
-                        else:
-                            callback(response.payload)
-                        self._log_event(
-                            EventType.CALLBACK,
-                            request,
-                            stage="result",
-                            status="ok",
-                            callback=f"{callback.__class__.__name__}",
-                            callback_dump=callback.callback_dump(),
-                            payload=self._payload_text(response.payload),
-                            payload_full=self._payload_text(
-                                response.payload, limit=None
-                            ),
-                        )
-                    except Exception as e:
-                        callback.error = e
-                        self._log_event(
-                            EventType.ERROR,
-                            request,
-                            stage="callback",
-                            status="error",
-                            callback=f"{callback.__class__.__name__}",
-                            callback_dump=callback.callback_dump(),
-                            error=self._payload_text(str(e)),
-                        )
-                    finally:
-                        callback.finish.set()
-                        with self._request_lock:
-                            self._pending_callbacks.pop(response.tag, None)
-                            self._pending_requests.pop(response.tag, None)
-                else:
-                    self._response.put(response)
-                    self._log_event(
-                        EventType.RECV,
-                        request,
-                        stage="result" if status == PacketStatus.NO_CALLBACK else "ack",
-                        status="ok",
-                        payload=self._payload_text(response.payload),
-                        payload_full=self._payload_text(response.payload, limit=None),
-                    )
-                    with self._request_lock:
-                        # Only pop for a true final result. A NO_CALLBACK reply
-                        # with a pending callback is the ACK of a two-step
-                        # HAS_CALLBACK request, whose result must match it.
-                        if status == PacketStatus.NO_CALLBACK and callback is None:
-                            self._pending_requests.pop(response.tag, None)
+                self._handle_frame(data_bytes)
         except ConnectionError:
             self._logger.info("Connection closed by server")
             self.disconnect()
@@ -232,6 +152,112 @@ class Client:
         except Exception as e:
             self._logger.error(f"Error receiving data: {e}")
             self.disconnect()
+
+    def _handle_frame(self, data_bytes: bytes):
+        """Process one response frame from the server.
+
+        Responses are routed to the per-tag mailbox of their request so a
+        caller can only ever receive the response of its own tag. Frames
+        whose call already timed out (no mailbox anymore) are parked in
+        _response for diagnostics and can never reach another caller.
+        """
+        data: Tuple[Response, PacketStatus] = pickle.loads(data_bytes)
+        response, status = data
+
+        with self._request_lock:
+            request = self._pending_requests.get(response.tag)
+            callback = self._pending_callbacks.get(response.tag)
+
+        if request is not None:
+            self._log_event(
+                EventType.TRANSPORT_RECV_LEN,
+                request,
+                bytes=FRAME_HEADER_SIZE,
+                frame_bytes=len(data_bytes),
+                source=format_endpoint((self._host, self._port)),
+            )
+            self._log_event(
+                EventType.TRANSPORT_RECV_BODY,
+                request,
+                bytes=len(data_bytes),
+                source=format_endpoint((self._host, self._port)),
+            )
+
+        if status == PacketStatus.PYTHON_VERSION_MISMATCH:
+            response.payload += f"\nclient python version: {sys.version}"
+            self._log_event(
+                EventType.RECV,
+                request,
+                stage="error",
+                status="python_version_mismatch",
+                payload=self._payload_text(response.payload),
+                payload_full=self._payload_text(response.payload, limit=None),
+            )
+            # tag=0 frame: the connection is unusable, deliver it to every
+            # waiting call instead of letting one caller swallow it.
+            with self._request_lock:
+                mailboxes = list(self._mailboxes.values())
+            for mailbox in mailboxes:
+                mailbox.put(response)
+            self._response.put(response)
+            return
+
+        if status == PacketStatus.HAS_CALLBACK and request is not None:
+            assert isinstance(callback, PostRequest)
+
+            try:
+                if isinstance(response.payload, RemoteError):
+                    callback.error = response.payload
+                else:
+                    callback(response.payload)
+                self._log_event(
+                    EventType.CALLBACK,
+                    request,
+                    stage="result",
+                    status="ok",
+                    callback=f"{callback.__class__.__name__}",
+                    callback_dump=callback.callback_dump(),
+                    payload=self._payload_text(response.payload),
+                    payload_full=self._payload_text(response.payload, limit=None),
+                )
+            except Exception as e:
+                callback.error = e
+                self._log_event(
+                    EventType.ERROR,
+                    request,
+                    stage="callback",
+                    status="error",
+                    callback=f"{callback.__class__.__name__}",
+                    callback_dump=callback.callback_dump(),
+                    error=self._payload_text(str(e)),
+                )
+            finally:
+                callback.finish.set()
+                with self._request_lock:
+                    self._pending_callbacks.pop(response.tag, None)
+                    self._pending_requests.pop(response.tag, None)
+        else:
+            self._log_event(
+                EventType.RECV,
+                request,
+                stage="result" if status == PacketStatus.NO_CALLBACK else "ack",
+                status="ok",
+                payload=self._payload_text(response.payload),
+                payload_full=self._payload_text(response.payload, limit=None),
+            )
+            with self._request_lock:
+                mailbox = self._mailboxes.get(response.tag)
+                # Only pop for a true final result. A NO_CALLBACK reply
+                # with a pending callback is the ACK of a two-step
+                # HAS_CALLBACK request, whose result must match it.
+                if status == PacketStatus.NO_CALLBACK and callback is None:
+                    self._pending_requests.pop(response.tag, None)
+            if mailbox is not None:
+                mailbox.put(response)
+            else:
+                # Stale/late frame: its call already timed out, so no caller
+                # can ever consume it as its own result. Park for diagnostics.
+                self._response.put(response)
 
     def disconnect(self):
         was_connected = self._connected
@@ -248,13 +274,14 @@ class Client:
             message = "Connection closed before request completed"
             error = ConnectionError(message)
             with self._request_lock:
-                for _ in range(self._response_waiters):
-                    self._response.put(
-                        Response(0, RemoteError("ConnectionError", message))
-                    )
+                mailboxes = list(self._mailboxes.values())
                 callbacks = list(self._pending_callbacks.values())
                 self._pending_callbacks.clear()
                 self._pending_requests.clear()
+                self._mailboxes.clear()
+            wakeup = Response(0, RemoteError("ConnectionError", message))
+            for mailbox in mailboxes:
+                mailbox.put(wakeup)
             for callback in callbacks:
                 callback.error = error
                 callback.finish.set()
@@ -284,6 +311,10 @@ class Client:
             request.session_uuid = self._session_uuid
             request.peer = self._local_peer
             self._pending_requests[request.tag] = request
+            mailbox = self._mailboxes.get(request.tag)
+            if mailbox is None:
+                mailbox = queue.Queue()
+                self._mailboxes[request.tag] = mailbox
             if post_request is not None:
                 self._pending_callbacks[request.tag] = post_request
 
@@ -335,13 +366,37 @@ class Client:
             target=format_endpoint((self._host, self._port)),
         )
 
-        started_at = time.monotonic()
         actual_timeout = self._timeout if timeout is None else timeout
+        started_at = time.monotonic()
+        deadline = started_at + actual_timeout
 
         with self._request_lock:
             self._response_waiters += 1
         try:
-            rs = self._response.get(timeout=actual_timeout)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise queue.Empty
+                try:
+                    rs = mailbox.get(timeout=remaining)
+                except queue.Empty:
+                    raise
+                if rs.tag != request.tag and rs.tag != 0:
+                    # Defensive: mailboxes are per-tag, so a foreign frame
+                    # here would be a routing bug. Drop it and keep waiting
+                    # instead of surfacing another request's result.
+                    # (tag=0 frames are global broadcasts: disconnect
+                    # wakeups and version-mismatch errors.)
+                    self._log_event(
+                        EventType.RECV,
+                        request,
+                        stage="discarded",
+                        status="tag_mismatch",
+                        payload=self._payload_text(rs.payload),
+                        note=f"discarded response of tag {rs.tag}",
+                    )
+                    continue
+                break
         except queue.Empty:
             elapsed_s = time.monotonic() - started_at
             pending_requests, pending_callbacks = self._counts()
@@ -369,10 +424,20 @@ class Client:
                 ),
                 note="Client did not receive response within timeout",
             )
+            # Clear pending state so the late response (which may still
+            # arrive) is routed to _response as stale instead of leaking a
+            # pending entry or reaching a later call().
+            with self._request_lock:
+                self._pending_requests.pop(request.tag, None)
+                self._pending_callbacks.pop(request.tag, None)
+                self._mailboxes.pop(request.tag, None)
             raise TimeoutError("Request timed out")
         finally:
             with self._request_lock:
                 self._response_waiters -= 1
+
+        with self._request_lock:
+            self._mailboxes.pop(request.tag, None)
 
         if isinstance(rs.payload, RemoteError):
             raise rs.payload
