@@ -113,7 +113,7 @@ class TestClientDisconnect(unittest.TestCase):
 
         client.disconnect()
 
-        self.assertTrue(client._response.empty())
+        self.assertTrue(client.no_pending_requests())
 
 
 class TestPythonExec(unittest.TestCase):
