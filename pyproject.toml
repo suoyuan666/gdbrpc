@@ -7,6 +7,12 @@ name = "gdbrpc"
 dynamic = ["version"]
 dependencies = ["cloudpickle>=0.0.0"]
 requires-python = ">=3.10"
+
+[project.optional-dependencies]
+# psutil is only needed by the monitor samplers; the RPC path never
+# imports it (commands.py imports psutil unconditionally but only runs
+# inside GDB where it is expected to be present).
+monitor = ["psutil>=0.0.0"]
 maintainers = [
     { name = "suoyuan", email = "s5n666@outlook.com" },
     { name = "Neo Xu", email = "neo.xu1990@gmail.com" }
@@ -23,6 +29,7 @@ classifiers = [
 
 [project.scripts]
 gdbrpc = "gdbrpc.__main__:main"
+gdbrpc-monitor = "gdbrpc.monitor.cli:main"
 
 [tool.setuptools]
 package-dir = { "gdbrpc" = "gdbrpc" }
