@@ -28,13 +28,17 @@ import gdb
 import gdbrpc
 import psutil
 
+from . import monitor
 from .server import Server
 
 g_socket_server: Server = None
 
 
 def start_gdb_socket_server(
-    port: int = 20819, host: str = "localhost", log_level=logging.INFO
+    port: int = 20819,
+    host: str = "localhost",
+    log_level=logging.INFO,
+    monitor: bool = True,
 ):
     """Start the GDB socket server"""
     global g_socket_server
@@ -45,7 +49,7 @@ def start_gdb_socket_server(
         )
         return
 
-    g_socket_server = Server(host, port, log_level)
+    g_socket_server = Server(host, port, log_level, monitor=monitor)
     g_socket_server.start()
 
 
@@ -81,6 +85,13 @@ class StartSocketServer(gdb.Command):
         parser.add_argument(
             "--debug", action="store_true", default=False, help="Enable debug logging"
         )
+        parser.add_argument(
+            "--no-monitor",
+            action="store_false",
+            dest="monitor",
+            default=True,
+            help="Disable the gdbrpc health monitor",
+        )
         return parser
 
     def __init__(self):
@@ -93,16 +104,18 @@ class StartSocketServer(gdb.Command):
             port = 20819
             host = "localhost"
             log_level = logging.INFO
+            monitor = True
         else:
             try:
                 args = self.parser.parse_args(args)
                 port = args.port
                 host = args.host
-                log_level = logging.DEBUG
+                log_level = logging.DEBUG if args.debug else logging.INFO
+                monitor = args.monitor
             except SystemExit:
                 return
 
-        start_gdb_socket_server(port, host, log_level)
+        start_gdb_socket_server(port, host, log_level, monitor=monitor)
 
 
 class StopSocketServer(gdb.Command):
@@ -146,6 +159,32 @@ class SocketServerStatus(gdb.Command):
             print("Socket Server Status: Not running")
         print(f"  Memory Usage: {memory['rss']:.1f} MB RSS, {memory['vms']:.1f} MB VMS")
         print(f"  Active Threads: {memory['threads']}")
+        self._print_monitor_status()
+
+    @classmethod
+    def _print_monitor_status(cls):
+        """Monitor section: main thread reads the shared in-memory
+        snapshot, no file IO."""
+        summary = monitor.status_summary()
+        if not summary:
+            print("  Monitor: disabled")
+            return
+        current = summary.get("current_cmd")
+        current_text = "-"
+        if current is not None:
+            elapsed = summary.get("current_ms") or 0.0
+            current_text = f"{current} ({elapsed:.0f} ms)"
+        print("  Monitor:")
+        print(f"    Running: {'Yes' if summary.get('running') else 'No'}")
+        print(f"    Dir: {summary.get('dir')}")
+        print(f"    Seq: {summary.get('seq')}")
+        print(
+            f"    Queued: {summary.get('rpc_queued')}  "
+            f"Running: {summary.get('rpc_running')}  "
+            f"Fire-and-forget: {summary.get('rpc_fire_and_forget')}"
+        )
+        print(f"    Current command: {current_text}")
+        print(f"    Sample source: {summary.get('sample_source')}")
 
 
 # !NOTE: This command is under development and may not work as expected

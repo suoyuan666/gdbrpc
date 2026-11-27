@@ -31,6 +31,7 @@ from typing import Any, Dict, Optional, Tuple
 
 import cloudpickle as pickle
 import gdb
+from gdbrpc import monitor
 from gdbrpc.utils import (
     FRAME_HEADER_SIZE,
     HUMAN_ONLY_FIELDS,
@@ -97,10 +98,12 @@ class Server:
         log_path: Optional[str] = None,
         timeout: float = 300,
         human_log_path: Optional[str] = None,
+        monitor: bool = True,
     ):
         self.port = port
         self.host = host
         self._timeout = timeout
+        self._monitor_enabled = monitor
         self.server: socket.socket
         self.running = False
         self.accept_thread: Optional[GdbThread] = None
@@ -224,6 +227,16 @@ class Server:
             self.accept_thread = GdbThread(target=self._accept, daemon=True)
             self.accept_thread.start()
 
+            # Monitor lifecycle follows the server lifecycle; all monitor
+            # calls are no-ops when this start() failed above.
+            if self._monitor_enabled:
+                try:
+                    monitor.start()
+                except Exception as e:
+                    # Fault containment: monitor problems must never
+                    # affect the RPC business path.
+                    self._logger.warning(f"monitor failed to start: {e}")
+
         except Exception as e:
             self._logger.error(f"Failed to start GDB Socket Server: {e}")
 
@@ -261,10 +274,14 @@ class Server:
             async_timeout = 0 if status == PacketStatus.HAS_CALLBACK else self._timeout
             async_exec = AsyncExec(request, timeout=async_timeout)
 
+            monitor.note_submitted(
+                request, has_callback=status == PacketStatus.HAS_CALLBACK
+            )
+
             # https://sourceware.org/gdb/current/onlinedocs/gdb.html/Threading-in-GDB.html
             # gdb.post_event is thread-safe, unlike gdb.execute.
             # gdb.post_event provides an ability to run any callable objects in the gdb main thread.
-            gdb.post_event(async_exec)
+            gdb.post_event(monitor.track(async_exec))
 
             self._log_event(
                 address,
@@ -365,6 +382,7 @@ class Server:
             except Exception:
                 # Avoid stderr output in GDB environment
                 pass
+            monitor.note_terminal(request, "dispatch_timeout", detail=error_msg)
             self._complete_request(request)
         except Exception as e:
             # Avoid stderr output (traceback.print_exc); it would leak
@@ -387,6 +405,7 @@ class Server:
             except Exception:
                 # Avoid stderr output in GDB environment
                 pass
+            monitor.note_terminal(request, "dispatch_error", detail=str(e))
             self._complete_request(request)
 
     def _process_requests(self, client: socket.socket, address: Tuple[str, int]):
@@ -394,6 +413,9 @@ class Server:
             try:
                 try:
                     data_bytes = socket_recv(client)
+                    # t_recv is captured before pickle.loads:
+                    # deserialize_ms must include deserialization time.
+                    t_recv = monitor.pre_recv()
                     payload = pickle.loads(data_bytes)
                 except (TypeError, ValueError) as e:
                     # cloudpickle needs the same Python version to serialize/deserialize the object.
@@ -419,6 +441,7 @@ class Server:
 
                 ctx = self._unpack_payload(payload)
                 self._register_request(address, ctx.request, ctx.callback_dump)
+                monitor.note_recv(ctx.request, t_recv)
 
                 self._log_event(
                     address,
@@ -501,5 +524,11 @@ class Server:
                     )
             except Exception as e:
                 self._logger.error(f"Error waiting for accept thread: {e}")
+
+        if self._monitor_enabled:
+            try:
+                monitor.stop()
+            except Exception as e:
+                self._logger.warning(f"monitor failed to stop cleanly: {e}")
 
         self._logger.info("GDB Socket Server stopped")

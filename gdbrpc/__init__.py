@@ -25,6 +25,8 @@ __all__ = [
     "ClientCLI",
     "GdbCommand",
     "GdbCommandBatch",
+    "HealthReader",
+    "MonitorTimeout",
     "PostRequest",
     "Request",
     "RemoteError",
@@ -33,12 +35,20 @@ __all__ = [
     "PythonExec",
     "Server",
     "ShellExec",
+    "SignatureRow",
+    "Verdict",
 ]
 
 from .cli import ClientCLI
 
 # Client must be imported first because ClientCLI depends on it
 from .client import Client
+from .monitor import (
+    HealthReader,
+    MonitorTimeout,
+    SignatureRow,
+    Verdict,
+)
 from .utils import (
     GdbCommand,
     GdbCommandBatch,
