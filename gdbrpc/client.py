@@ -36,7 +36,7 @@ import cloudpickle as pickle
 from gdbrpc.utils import (
     FRAME_HEADER_SIZE,
     HUMAN_ONLY_FIELDS,
-    EventType,
+    TraceEvent,
     PacketStatus,
     PostRequest,
     RemoteError,
@@ -90,14 +90,14 @@ class Client:
         )
 
     def _log_human_event(
-        self, event: EventType, request: Optional[Request] = None, **fields
+        self, event: TraceEvent, request: Optional[Request] = None, **fields
     ) -> None:
         message = format_human_event("client", event, request, **fields)
         if message is not None:
             self._human_logger.info(message)
 
     def _log_event(
-        self, event: EventType, request: Optional[Request] = None, **fields
+        self, event: TraceEvent, request: Optional[Request] = None, **fields
     ) -> None:
         parts = [f"peer={self._local_peer or 'unknown'}"]
         parts.append(f"session={self._session_uuid or 'unknown'}")
@@ -131,7 +131,7 @@ class Client:
             self._next_req_seq = 0
             self._local_peer = format_endpoint(self._socket.getsockname())
             self._log_event(
-                EventType.CONNECT, target=format_endpoint((self._host, self._port))
+                TraceEvent.CONNECT, target=format_endpoint((self._host, self._port))
             )
 
             threading.Thread(
@@ -168,7 +168,7 @@ class Client:
             message = f"{response.payload}\nclient python version: {sys.version}"
             self._fail_pending("PythonVersionMismatch", message)
             self._log_event(
-                EventType.RECV, stage="error", status="python_version_mismatch",
+                TraceEvent.RECV, stage="error", status="python_version_mismatch",
                 payload=self._payload_text(message),
                 payload_full=self._payload_text(message, limit=None),
             )
@@ -202,14 +202,14 @@ class Client:
                         del self._pending[response.tag]
         
         self._log_event(
-            EventType.TRANSPORT_RECV_LEN,
+            TraceEvent.TRANSPORT_RECV_LEN,
             request,
             bytes=FRAME_HEADER_SIZE,
             frame_bytes=len(data_bytes),
             source=format_endpoint((self._host, self._port)),
         )
         self._log_event(
-            EventType.TRANSPORT_RECV_BODY,
+            TraceEvent.TRANSPORT_RECV_BODY,
             request,
             bytes=len(data_bytes),
             source=format_endpoint((self._host, self._port)),
@@ -223,7 +223,7 @@ class Client:
                 else:
                     callback(response.payload)
                 self._log_event(
-                    EventType.CALLBACK,
+                    TraceEvent.CALLBACK,
                     request,
                     stage="result",
                     status="ok",
@@ -235,7 +235,7 @@ class Client:
             except Exception as e:
                 callback.error = e
                 self._log_event(
-                    EventType.ERROR,
+                    TraceEvent.ERROR,
                     request,
                     stage="callback",
                     status="error",
@@ -247,7 +247,7 @@ class Client:
                 callback.finish.set()
         else:
             self._log_event(
-                EventType.RECV,
+                TraceEvent.RECV,
                 request,
                 stage="ack" if callback is not None else "result",
                 status="ok",
@@ -271,7 +271,7 @@ class Client:
             self._connected = False
         self._fail_pending("ConnectionError", "Connection closed before request completed")
         self._log_event(
-            EventType.DISCONNECT, target=format_endpoint((self._host, self._port))
+            TraceEvent.DISCONNECT, target=format_endpoint((self._host, self._port))
         )
         if hasattr(self, "_socket"):
             try:
@@ -334,7 +334,7 @@ class Client:
             pending.fail_callback(error)
             requests, callbacks = self._counts()
             self._log_event(
-                EventType.TIMEOUT,
+                TraceEvent.TIMEOUT,
                 request,
                 stage="waiting_result",
                 target="transport_recv",
@@ -361,7 +361,7 @@ class Client:
         }
 
         self._log_event(
-            EventType.SEND,
+            TraceEvent.SEND,
             request,
             type=request.__class__.__name__,
             dump=request.dump(),
@@ -377,14 +377,14 @@ class Client:
         with self._send_lock:
             socket_send(connection, data)
         self._log_event(
-            EventType.TRANSPORT_SEND_LEN,
+            TraceEvent.TRANSPORT_SEND_LEN,
             request,
             bytes=FRAME_HEADER_SIZE,
             frame_bytes=len(data),
             target=format_endpoint((self._host, self._port)),
         )
         self._log_event(
-            EventType.TRANSPORT_SEND_BODY,
+            TraceEvent.TRANSPORT_SEND_BODY,
             request,
             bytes=len(data),
             target=format_endpoint((self._host, self._port)),

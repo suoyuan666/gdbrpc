@@ -34,7 +34,7 @@ import gdb
 from gdbrpc.utils import (
     FRAME_HEADER_SIZE,
     HUMAN_ONLY_FIELDS,
-    EventType,
+    TraceEvent,
     PacketStatus,
     RemoteError,
     Request,
@@ -70,13 +70,29 @@ class GdbThread(threading.Thread):
 
 
 class AsyncExec:
-    def __init__(self, request: Request, timeout: float = 300):
+    def __init__(
+        self, request: Request, timeout: float = 300,
+        trace: Optional[Callable[[TraceEvent], None]] = None,
+    ):
+        self._trace = trace
         self.request: Request = request
         self._queue = queue.Queue()
         self._timeout = timeout
 
+    def _emit(self, event: TraceEvent):
+        if self._trace is not None:
+            try:
+                self._trace(event)
+            except Exception:
+                # Tracing must never change request execution or captured output.
+                pass
+
     def __call__(self):
-        self.request(self._queue)
+        self._emit(TraceEvent.EXEC_START)
+        try:
+            self.request(self._queue)
+        finally:
+            self._emit(TraceEvent.EXEC_END)
 
     def get_result(self) -> Any:
         try:
@@ -123,7 +139,7 @@ class Server:
         # available through the per-session file handler above.
 
     def _log_human_event(
-        self, event: EventType, request: Optional[Request] = None, **fields
+        self, event: TraceEvent, request: Optional[Request] = None, **fields
     ) -> None:
         message = format_human_event("server", event, request, **fields)
         if message is not None:
@@ -132,7 +148,7 @@ class Server:
     def _log_event(
         self,
         address: Tuple[str, int],
-        event: EventType,
+        event: TraceEvent,
         request: Optional[Request] = None,
         **fields,
     ) -> None:
@@ -236,7 +252,7 @@ class Server:
                 with self.clients_lock:
                     self.clients[address] = client
 
-                self._log_event(address, EventType.CONNECT)
+                self._log_event(address, TraceEvent.CONNECT)
 
                 GdbThread(
                     target=self._process_requests,
@@ -259,7 +275,10 @@ class Server:
         callback_type, callback_dump = ctx.callback_type, ctx.callback_dump
         try:
             async_timeout = 0 if status == PacketStatus.HAS_CALLBACK else self._timeout
-            async_exec = AsyncExec(request, timeout=async_timeout)
+            async_exec = AsyncExec(
+                request, timeout=async_timeout,
+                trace=lambda event: self._log_event(address, event, request),
+            )
 
             # https://sourceware.org/gdb/current/onlinedocs/gdb.html/Threading-in-GDB.html
             # gdb.post_event is thread-safe, unlike gdb.execute.
@@ -268,7 +287,7 @@ class Server:
 
             self._log_event(
                 address,
-                EventType.DISPATCH,
+                TraceEvent.DISPATCH,
                 request,
                 type=request.__class__.__name__,
             )
@@ -276,7 +295,7 @@ class Server:
             if status == PacketStatus.HAS_CALLBACK:
                 self._log_event(
                     address,
-                    EventType.REPLY,
+                    TraceEvent.REPLY,
                     request,
                     stage="ack",
                     status="ok",
@@ -289,7 +308,7 @@ class Server:
                 send_response(ack_bytes)
                 self._log_event(
                     address,
-                    EventType.TRANSPORT_SEND_LEN,
+                    TraceEvent.TRANSPORT_SEND_LEN,
                     request,
                     bytes=FRAME_HEADER_SIZE,
                     frame_bytes=len(ack_bytes),
@@ -297,7 +316,7 @@ class Server:
                 )
                 self._log_event(
                     address,
-                    EventType.TRANSPORT_SEND_BODY,
+                    TraceEvent.TRANSPORT_SEND_BODY,
                     request,
                     bytes=len(ack_bytes),
                     target=format_endpoint(address),
@@ -309,7 +328,7 @@ class Server:
 
             self._log_event(
                 address,
-                EventType.DONE,
+                TraceEvent.DONE,
                 request,
                 stage="result",
                 status="ok",
@@ -323,7 +342,7 @@ class Server:
             send_response(response_bytes)
             self._log_event(
                 address,
-                EventType.TRANSPORT_SEND_LEN,
+                TraceEvent.TRANSPORT_SEND_LEN,
                 request,
                 bytes=FRAME_HEADER_SIZE,
                 frame_bytes=len(response_bytes),
@@ -331,7 +350,7 @@ class Server:
             )
             self._log_event(
                 address,
-                EventType.TRANSPORT_SEND_BODY,
+                TraceEvent.TRANSPORT_SEND_BODY,
                 request,
                 bytes=len(response_bytes),
                 target=format_endpoint(address),
@@ -344,7 +363,7 @@ class Server:
             pending_requests, pending_callbacks = self._counts()
             self._log_event(
                 address,
-                EventType.TIMEOUT,
+                TraceEvent.TIMEOUT,
                 request,
                 stage="waiting_result",
                 target="async_exec",
@@ -372,7 +391,7 @@ class Server:
             # when the server runs inside GDB.
             self._log_event(
                 address,
-                EventType.ERROR,
+                TraceEvent.ERROR,
                 request,
                 stage="dispatch",
                 status="error",
@@ -430,7 +449,7 @@ class Server:
 
                 self._log_event(
                     address,
-                    EventType.TRANSPORT_RECV_LEN,
+                    TraceEvent.TRANSPORT_RECV_LEN,
                     ctx.request,
                     bytes=FRAME_HEADER_SIZE,
                     frame_bytes=len(data_bytes),
@@ -438,14 +457,14 @@ class Server:
                 )
                 self._log_event(
                     address,
-                    EventType.TRANSPORT_RECV_BODY,
+                    TraceEvent.TRANSPORT_RECV_BODY,
                     ctx.request,
                     bytes=len(data_bytes),
                     source=format_endpoint(address),
                 )
                 self._log_event(
                     address,
-                    EventType.RECV,
+                    TraceEvent.RECV,
                     ctx.request,
                     type=ctx.request.__class__.__name__,
                     dump=ctx.request.dump(),
@@ -475,7 +494,7 @@ class Server:
 
         try:
             client.close()
-            self._log_event(address, EventType.DISCONNECT)
+            self._log_event(address, TraceEvent.DISCONNECT)
             with self.clients_lock:
                 self.clients.pop(address, None)
             with self._state_lock:
@@ -488,7 +507,7 @@ class Server:
             for address, client in self.clients.items():
                 try:
                     client.close()
-                    self._log_event(address, EventType.DISCONNECT)
+                    self._log_event(address, TraceEvent.DISCONNECT)
                 except Exception as e:
                     self._logger.error(f"Error closing client socket {address}: {e}")
             self.clients.clear()
