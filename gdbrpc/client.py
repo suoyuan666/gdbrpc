@@ -70,7 +70,7 @@ class Client:
         port: int = 20819,
         log_level: int = logging.INFO,
         log_path: Optional[str] = None,
-        timeout: float = 300,
+        timeout: Optional[float] = None,
         human_log_path: Optional[str] = None,
     ):
         self._host = host
@@ -294,6 +294,10 @@ class Client:
         if post_request is not None and not isinstance(post_request, PostRequest):
             raise TypeError("post_request must be a PostRequest instance or None")
 
+        actual_timeout = self._timeout if timeout is None else timeout
+        if actual_timeout is not None and not (0 <= actual_timeout <= threading.TIMEOUT_MAX):
+            raise ValueError("timeout must be non-negative and finite")
+
         # Each invocation needs a stable wire identity, including retries
         # and concurrent submissions of the same Request instance.
         request = copy(request)
@@ -311,7 +315,6 @@ class Client:
             request.peer = self._local_peer
             self._pending[request.tag] = pending
 
-        actual_timeout = self._timeout if timeout is None else timeout
         try:
             self._send_request(connection, request, post_request)
         except Exception as error:
@@ -338,7 +341,7 @@ class Client:
                 request,
                 stage="waiting_result",
                 target="transport_recv",
-                timeout_s=int(actual_timeout),
+                timeout_s=actual_timeout,
                 elapsed_s=f"{time.monotonic() - started_at:.3f}",
                 dump=request.dump(),
                 callback=type(post_request).__name__ if post_request else None,

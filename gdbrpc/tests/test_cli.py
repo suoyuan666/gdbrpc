@@ -218,6 +218,12 @@ class TestCLI(unittest.TestCase):
         output.assert_called_once_with("command-result")
 
     @mock.patch("gdbrpc.cli.Client", FakeClient)
+    def test_run_script_no_default_deadline(self):
+        with mock.patch("gdbrpc.cli.print_result") as output:
+            self.assertEqual(cli.run_script("localhost", 20819, "emit(1)", wait=True), 0)
+            output.assert_called_once_with("callback-result")
+
+    @mock.patch("gdbrpc.cli.Client", FakeClient)
     def test_run_script_waits_for_one_callback(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "wait.py"

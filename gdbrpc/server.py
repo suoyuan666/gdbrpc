@@ -71,7 +71,7 @@ class GdbThread(threading.Thread):
 
 class AsyncExec:
     def __init__(
-        self, request: Request, timeout: float = 300,
+        self, request: Request, timeout: Optional[float] = None,
         trace: Optional[Callable[[TraceEvent], None]] = None,
     ):
         self._trace = trace
@@ -91,6 +91,9 @@ class AsyncExec:
         self._emit(TraceEvent.EXEC_START)
         try:
             self.request(self._queue)
+        except (Exception, KeyboardInterrupt) as error:
+            # A custom request may raise before publishing any result.
+            self._queue.put(RemoteError(type(error).__name__, str(error)))
         finally:
             self._emit(TraceEvent.EXEC_END)
 
@@ -111,7 +114,7 @@ class Server:
         port: int = 20819,
         log_level: int = logging.INFO,
         log_path: Optional[str] = None,
-        timeout: float = 300,
+        timeout: Optional[float] = None,
         human_log_path: Optional[str] = None,
     ):
         self.port = port
@@ -367,7 +370,7 @@ class Server:
                 request,
                 stage="waiting_result",
                 target="async_exec",
-                timeout_s=int(self._timeout),
+                timeout_s=self._timeout,
                 elapsed_s=f"{elapsed_s:.3f}",
                 callback=callback_type,
                 callback_dump=callback_dump,
@@ -375,8 +378,8 @@ class Server:
                 pending_callbacks=pending_callbacks,
                 note="AsyncExec did not receive result from gdb main thread",
             )
-            error_msg = (
-                f"Timeout after {elapsed_s:.1f}s: AsyncExec did not receive result"
+            error_msg = RemoteError(
+                "TimeoutError", f"Server waited {elapsed_s:.1f}s for the GDB result"
             )
             try:
                 error_bytes = pickle.dumps((Response(request.tag, error_msg), status))

@@ -53,7 +53,7 @@ def print_result(result: Any):
 
 
 def run_commands(
-    host: str, port: int, commands: list[str], timeout: float = 300
+    host: str, port: int, commands: list[str], timeout: float | None = None
 ) -> int:
     client = Client(host, port, log_level=logging.WARNING, log_path=os.devnull)
     if not client.connect():
@@ -88,7 +88,7 @@ def run_script(
     port: int,
     source_or_path: str,
     wait: bool = False,
-    timeout: float = 300,
+    timeout: float | None = None,
 ) -> int:
     path = Path(source_or_path)
     if path.is_file():
@@ -116,7 +116,7 @@ def run_script(
         callback = PrintResult()
         start = time.monotonic()
         client.call(request, callback, timeout=timeout)
-        remaining = max(0, timeout - (time.monotonic() - start))
+        remaining = None if timeout is None else max(0, timeout - (time.monotonic() - start))
         if not callback.finish.wait(remaining):
             raise TimeoutError("Callback timed out")
         if callback.error is not None:
@@ -136,8 +136,8 @@ def run_script(
 
 
 class ClientCLI(Client):
-    def __init__(self, host, port):
-        super().__init__(host, port, log_level=logging.WARNING)
+    def __init__(self, host, port, timeout=None):
+        super().__init__(host, port, log_level=logging.WARNING, timeout=timeout)
 
     def _show_command_help(self):
         print("Welcome to the GDB Remote Protocol Client")
