@@ -27,7 +27,7 @@ import socket
 import sys
 import threading
 import time
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import cloudpickle as pickle
 import gdb
@@ -250,7 +250,7 @@ class Server:
 
     def _process_requests_core(
         self,
-        client: socket.socket,
+        send_response: Callable[[bytes], None],
         address: Tuple[str, int],
         ctx: RequestContext,
     ) -> None:
@@ -286,7 +286,7 @@ class Server:
                 ack_bytes = pickle.dumps(
                     (Response(request.tag, request.tag), PacketStatus.NO_CALLBACK)
                 )
-                socket_send(client, ack_bytes)
+                send_response(ack_bytes)
                 self._log_event(
                     address,
                     EventType.TRANSPORT_SEND_LEN,
@@ -320,7 +320,7 @@ class Server:
             )
 
             response_bytes = pickle.dumps((Response(request.tag, message), status))
-            socket_send(client, response_bytes)
+            send_response(response_bytes)
             self._log_event(
                 address,
                 EventType.TRANSPORT_SEND_LEN,
@@ -361,7 +361,7 @@ class Server:
             )
             try:
                 error_bytes = pickle.dumps((Response(request.tag, error_msg), status))
-                socket_send(client, error_bytes)
+                send_response(error_bytes)
             except Exception:
                 # Avoid stderr output in GDB environment
                 pass
@@ -383,13 +383,21 @@ class Server:
             try:
                 error_msg = f"Error: {str(e)}"
                 error_bytes = pickle.dumps((Response(request.tag, error_msg), status))
-                socket_send(client, error_bytes)
+                send_response(error_bytes)
             except Exception:
                 # Avoid stderr output in GDB environment
                 pass
             self._complete_request(request)
 
     def _process_requests(self, client: socket.socket, address: Tuple[str, int]):
+        # All workers for this connection share one writer. sendall() may
+        # require multiple writes, so hold the lock for the entire frame.
+        send_lock = threading.Lock()
+
+        def send_response(data: bytes) -> None:
+            with send_lock:
+                socket_send(client, data)
+
         while self.running:
             try:
                 try:
@@ -414,7 +422,7 @@ class Server:
                     response = pickle.dumps(
                         (Response(0, message), PacketStatus.PYTHON_VERSION_MISMATCH)
                     )
-                    socket_send(client, response)
+                    send_response(response)
                     continue
 
                 ctx = self._unpack_payload(payload)
@@ -453,7 +461,7 @@ class Server:
 
                 GdbThread(
                     target=self._process_requests_core,
-                    args=(client, address, ctx),
+                    args=(send_response, address, ctx),
                     daemon=True,
                 ).start()
 
