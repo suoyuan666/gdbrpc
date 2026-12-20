@@ -18,6 +18,7 @@
         - [From PyPI](#from-pypi)
         - [From Source](#from-source)
     - [Requirements](#requirements)
+    - [运行测试](#运行测试)
     - [Quick Start](#quick-start)
         - [Starting the GDB Server](#starting-the-gdb-server)
         - [Using the Python Client](#using-the-python-client)
@@ -69,6 +70,15 @@ pip install -e .
 - Python >= 3.10
 - GDB with Python support
 - cloudpickle >= 0.0.0
+- psutil
+
+## 运行测试
+
+在仓库根目录下，可以使用 uv 运行单元测试。
+
+```bash
+uv run python -m unittest discover -s gdbrpc/tests -v
+```
 
 ## Quick Start
 

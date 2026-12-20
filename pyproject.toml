@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "gdbrpc"
 dynamic = ["version"]
-dependencies = ["cloudpickle>=0.0.0"]
+dependencies = ["cloudpickle>=0.0.0", "psutil>=0.0.0"]
 requires-python = ">=3.10"
 maintainers = [
     { name = "suoyuan", email = "s5n666@outlook.com" },

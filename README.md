@@ -15,6 +15,7 @@ A Python-based RPC (Remote Procedure Call) framework for GDB (GNU Debugger) that
         - [From PyPI](#from-pypi)
         - [From Source](#from-source)
     - [Requirements](#requirements)
+    - [Running Tests](#running-tests)
     - [Quick Start](#quick-start)
         - [Starting the GDB Server](#starting-the-gdb-server)
         - [Using the Python Client](#using-the-python-client)
@@ -67,6 +68,15 @@ pip install -e .
 - Python >= 3.10
 - GDB with Python support
 - cloudpickle >= 0.0.0
+- psutil
+
+## Running Tests
+
+You can run the unit tests with uv from the repository root.
+
+```bash
+uv run python -m unittest discover -s gdbrpc/tests -v
+```
 
 ## Quick Start
 
