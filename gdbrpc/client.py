@@ -72,10 +72,16 @@ class Client:
         log_path: Optional[str] = None,
         timeout: Optional[float] = None,
         human_log_path: Optional[str] = None,
+        *, monitor=None,
     ):
         self._host = host
         self._port = port
         self._timeout = timeout
+        if monitor is not None:
+            from .monitor.wait import as_monitor
+
+            monitor = as_monitor(monitor)
+        self.monitor = monitor
         self._socket: socket.socket
         self._connected = False
         self._session_uuid: Optional[str] = None
@@ -288,7 +294,9 @@ class Client:
         request: Request,
         post_request: Optional[PostRequest] = None,
         timeout: Optional[float] = None,
+        *, on_status=None, stop_when=None,
     ):
+        """Wait for a result (or callback ACK). A stop policy abandons only this wait."""
         if not isinstance(request, Request):
             raise TypeError("request must be a Request instance")
         if post_request is not None and not isinstance(post_request, PostRequest):
@@ -297,6 +305,8 @@ class Client:
         actual_timeout = self._timeout if timeout is None else timeout
         if actual_timeout is not None and not (0 <= actual_timeout <= threading.TIMEOUT_MAX):
             raise ValueError("timeout must be non-negative and finite")
+        if self.monitor is None and (on_status is not None or stop_when is not None):
+            raise ValueError("on_status and stop_when require Client(monitor=...)")
 
         # Each invocation needs a stable wire identity, including retries
         # and concurrent submissions of the same Request instance.
@@ -326,6 +336,12 @@ class Client:
 
         started_at = time.monotonic()
         try:
+            if self.monitor is not None:
+                from .monitor.wait import wait_for_response
+
+                return wait_for_response(
+                    pending.future, self.monitor, request, actual_timeout, on_status, stop_when
+                )
             return pending.future.result(timeout=actual_timeout)
         except FutureTimeout:
             with self._request_lock:
@@ -351,6 +367,13 @@ class Client:
                 note="Client did not receive response within timeout",
             )
             raise error from None
+        except BaseException as error:
+            # Abandon only this wait. A completed ACK still owns its callback.
+            with self._request_lock:
+                if not pending.future.done():
+                    self._pending.pop(request.tag, None)
+                    pending.fail_callback(error)
+            raise
 
     def _send_request(self, connection, request, post_request):
         has_callback = post_request is not None
