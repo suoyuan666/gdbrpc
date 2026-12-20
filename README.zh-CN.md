@@ -182,6 +182,51 @@ gdbrpc --port 20819 -f wait_stop.py --wait
 等待脚本必须在调用 `emit` 前注销 GDB callback。一次 CLI 调用只接收一个值，首版
 不支持连续事件流。
 
+## 在 Python 脚本中监控 GDB
+
+Client、Server 和 CLI 默认无限等待。可以用 `Client(timeout=60)`、单次
+`call(..., timeout=60)` 或 CLI 的 `--timeout 60` 限制等待时间。单次调用传
+`None` 会继承 Client 配置。升级时也要重新加载 GDB 内的 Server，旧版本仍有自己的超时。
+
+在本机 GDB 中启动 gdbrpc Server 后，将以下脚本保存为 `monitor.py`，运行
+`python monitor.py <gdb-pid>`。请传入 GDB 自身的进程 ID。脚本会在等待所有线程的
+调用栈时打印状态更新，收到结果后打印调用栈。
+
+```python
+import sys
+
+import gdbrpc
+
+gdb_pid = int(sys.argv[1])
+client = gdbrpc.Client(monitor=gdb_pid)
+if not client.connect():
+    raise ConnectionError("GDB RPC unavailable")
+try:
+    request = gdbrpc.GdbCommand("thread apply all bt")
+    print(client.call(request, on_status=print))
+finally:
+    client.disconnect()
+```
+
+- 如果脚本通过 `subprocess.Popen` 启动 GDB，可以直接传入返回的进程对象
+  `monitor=gdb_process`。也可以传入 Server 结构化日志路径或 `GDBMonitor`。
+  同时采集两种来源时用 `monitor=gdbrpc.GDBMonitor(process=gdb_process, log_path=server_log)`。
+  Linux 进程采样要求同一 PID 命名空间。请求阶段需要该次运行的 INFO 结构化日志，
+  请使用 `gdbrpc_server-*-pid*.log`，排除带 `-human-` 的文件。
+- 等待期间默认每秒在调用线程采样，收到结果立即唤醒。无需调用 `start()`。
+  状态含等待时长 `elapsed`、阶段 `phase`、执行时长 `execution_time`、
+  进程诊断 `diagnosis`、活动 `activity`、连续未观察到活动的时间 `inactive_for`
+  和原始快照 `snapshot`。执行时长按日志本地时间估算。缺少证据时返回 `None` 或
+  `UNKNOWN`。CPU 和 IO 活动无法证明业务进度，静默也不能证明死锁。
+- `stop_when` 返回真会抛出 `concurrent.futures.CancelledError`。显式等待到期
+  会抛出 `TimeoutError`。两者都只停止本次等待，GDB 仍可能执行命令。
+  监控先确认进程退出或 PID 复用时抛出 `ChildProcessError`，连接先断开时收到
+  `RemoteError("ConnectionError", ...)`。回调应快速返回。使用 `PostRequest`
+  时 `call` 只等 ACK，之后通过 `callback.finish` 等待结果。
+- 需要在调用之外监控时，可以单独使用 `monitor.sample()`，或先注册
+  `on_sample(callback)` / `on_change(callback)`，再用 `with monitor:` 启动后台采样。
+  默认保留 60 个快照，每个日志文件最多跟踪最近 256 个请求。
+
 ## TODO
 
 - [ ] 让 CLI 有接近 GDB CLI 的体验
