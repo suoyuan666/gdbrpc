@@ -83,3 +83,12 @@ try:
     __version__ = version
 except ImportError:
     __version__ = "0.0.0.dev0"
+
+
+def __getattr__(name):
+    # Keep the external monitor out of GDB's startup path.
+    if name == "GDBMonitor":
+        from .monitor import GDBMonitor
+
+        return GDBMonitor
+    raise AttributeError(name)
