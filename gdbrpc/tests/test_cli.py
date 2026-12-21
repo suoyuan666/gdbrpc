@@ -113,7 +113,7 @@ class TestClientDisconnect(unittest.TestCase):
 
         client.disconnect()
 
-        self.assertTrue(client._response.empty())
+        self.assertTrue(client.no_pending_requests())
 
 
 class TestPythonExec(unittest.TestCase):
@@ -216,6 +216,12 @@ class TestCLI(unittest.TestCase):
         self.assertEqual(client.request.source, 'print("uploaded")\n')
         self.assertFalse(client.request.wait)
         output.assert_called_once_with("command-result")
+
+    @mock.patch("gdbrpc.cli.Client", FakeClient)
+    def test_run_script_no_default_deadline(self):
+        with mock.patch("gdbrpc.cli.print_result") as output:
+            self.assertEqual(cli.run_script("localhost", 20819, "emit(1)", wait=True), 0)
+            output.assert_called_once_with("callback-result")
 
     @mock.patch("gdbrpc.cli.Client", FakeClient)
     def test_run_script_waits_for_one_callback(self):

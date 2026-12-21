@@ -119,7 +119,7 @@ def setup_file_logging(
 
 def format_human_event(
     role: str,
-    event: "EventType",
+    event: "TraceEvent",
     request: Optional["Request"] = None,
     **fields: Any,
 ) -> Optional[str]:
@@ -162,7 +162,7 @@ def format_human_event(
 HUMAN_ONLY_FIELDS = frozenset({"payload_full"})
 
 
-class EventType(str, Enum):
+class TraceEvent(str, Enum):
     CONNECT = "connect"
     DISCONNECT = "disconnect"
     SEND = "send"
@@ -171,6 +171,8 @@ class EventType(str, Enum):
     ERROR = "error"
     TIMEOUT = "timeout"
     DISPATCH = "dispatch"
+    EXEC_START = "exec_start"
+    EXEC_END = "exec_end"
     DONE = "done"
     REPLY = "reply"
     TRANSPORT_SEND_LEN = "transport_send_len"
@@ -180,21 +182,21 @@ class EventType(str, Enum):
 
 
 HUMAN_EVENT_NAMES = {
-    ("client", EventType.SEND): "SEND REQUEST",
-    ("server", EventType.RECV): "RECEIVE REQUEST",
-    ("server", EventType.DISPATCH): "DISPATCH GDB COMMAND",
-    ("server", EventType.REPLY): "SEND ACK",
-    ("server", EventType.DONE): "RECEIVE GDB RESPONSE",
-    ("client", EventType.RECV): "RECEIVE RESPONSE",
-    ("client", EventType.CALLBACK): "CALLBACK RESULT",
-    ("client", EventType.CONNECT): "CONNECT",
-    ("client", EventType.DISCONNECT): "DISCONNECT",
-    ("server", EventType.CONNECT): "CONNECT",
-    ("server", EventType.DISCONNECT): "DISCONNECT",
-    ("client", EventType.ERROR): "ERROR",
-    ("server", EventType.ERROR): "ERROR",
-    ("client", EventType.TIMEOUT): "TIMEOUT",
-    ("server", EventType.TIMEOUT): "TIMEOUT",
+    ("client", TraceEvent.SEND): "SEND REQUEST",
+    ("server", TraceEvent.RECV): "RECEIVE REQUEST",
+    ("server", TraceEvent.DISPATCH): "DISPATCH GDB COMMAND",
+    ("server", TraceEvent.REPLY): "SEND ACK",
+    ("server", TraceEvent.DONE): "RECEIVE GDB RESPONSE",
+    ("client", TraceEvent.RECV): "RECEIVE RESPONSE",
+    ("client", TraceEvent.CALLBACK): "CALLBACK RESULT",
+    ("client", TraceEvent.CONNECT): "CONNECT",
+    ("client", TraceEvent.DISCONNECT): "DISCONNECT",
+    ("server", TraceEvent.CONNECT): "CONNECT",
+    ("server", TraceEvent.DISCONNECT): "DISCONNECT",
+    ("client", TraceEvent.ERROR): "ERROR",
+    ("server", TraceEvent.ERROR): "ERROR",
+    ("client", TraceEvent.TIMEOUT): "TIMEOUT",
+    ("server", TraceEvent.TIMEOUT): "TIMEOUT",
 }
 
 

@@ -27,14 +27,14 @@ import socket
 import sys
 import threading
 import time
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import cloudpickle as pickle
 import gdb
 from gdbrpc.utils import (
     FRAME_HEADER_SIZE,
     HUMAN_ONLY_FIELDS,
-    EventType,
+    TraceEvent,
     PacketStatus,
     RemoteError,
     Request,
@@ -70,13 +70,32 @@ class GdbThread(threading.Thread):
 
 
 class AsyncExec:
-    def __init__(self, request: Request, timeout: float = 300):
+    def __init__(
+        self, request: Request, timeout: Optional[float] = None,
+        trace: Optional[Callable[[TraceEvent], None]] = None,
+    ):
+        self._trace = trace
         self.request: Request = request
         self._queue = queue.Queue()
         self._timeout = timeout
 
+    def _emit(self, event: TraceEvent):
+        if self._trace is not None:
+            try:
+                self._trace(event)
+            except Exception:
+                # Tracing must never change request execution or captured output.
+                pass
+
     def __call__(self):
-        self.request(self._queue)
+        self._emit(TraceEvent.EXEC_START)
+        try:
+            self.request(self._queue)
+        except (Exception, KeyboardInterrupt) as error:
+            # A custom request may raise before publishing any result.
+            self._queue.put(RemoteError(type(error).__name__, str(error)))
+        finally:
+            self._emit(TraceEvent.EXEC_END)
 
     def get_result(self) -> Any:
         try:
@@ -95,7 +114,7 @@ class Server:
         port: int = 20819,
         log_level: int = logging.INFO,
         log_path: Optional[str] = None,
-        timeout: float = 300,
+        timeout: Optional[float] = None,
         human_log_path: Optional[str] = None,
     ):
         self.port = port
@@ -123,7 +142,7 @@ class Server:
         # available through the per-session file handler above.
 
     def _log_human_event(
-        self, event: EventType, request: Optional[Request] = None, **fields
+        self, event: TraceEvent, request: Optional[Request] = None, **fields
     ) -> None:
         message = format_human_event("server", event, request, **fields)
         if message is not None:
@@ -132,7 +151,7 @@ class Server:
     def _log_event(
         self,
         address: Tuple[str, int],
-        event: EventType,
+        event: TraceEvent,
         request: Optional[Request] = None,
         **fields,
     ) -> None:
@@ -236,7 +255,7 @@ class Server:
                 with self.clients_lock:
                     self.clients[address] = client
 
-                self._log_event(address, EventType.CONNECT)
+                self._log_event(address, TraceEvent.CONNECT)
 
                 GdbThread(
                     target=self._process_requests,
@@ -250,7 +269,7 @@ class Server:
 
     def _process_requests_core(
         self,
-        client: socket.socket,
+        send_response: Callable[[bytes], None],
         address: Tuple[str, int],
         ctx: RequestContext,
     ) -> None:
@@ -259,7 +278,10 @@ class Server:
         callback_type, callback_dump = ctx.callback_type, ctx.callback_dump
         try:
             async_timeout = 0 if status == PacketStatus.HAS_CALLBACK else self._timeout
-            async_exec = AsyncExec(request, timeout=async_timeout)
+            async_exec = AsyncExec(
+                request, timeout=async_timeout,
+                trace=lambda event: self._log_event(address, event, request),
+            )
 
             # https://sourceware.org/gdb/current/onlinedocs/gdb.html/Threading-in-GDB.html
             # gdb.post_event is thread-safe, unlike gdb.execute.
@@ -268,7 +290,7 @@ class Server:
 
             self._log_event(
                 address,
-                EventType.DISPATCH,
+                TraceEvent.DISPATCH,
                 request,
                 type=request.__class__.__name__,
             )
@@ -276,7 +298,7 @@ class Server:
             if status == PacketStatus.HAS_CALLBACK:
                 self._log_event(
                     address,
-                    EventType.REPLY,
+                    TraceEvent.REPLY,
                     request,
                     stage="ack",
                     status="ok",
@@ -286,10 +308,10 @@ class Server:
                 ack_bytes = pickle.dumps(
                     (Response(request.tag, request.tag), PacketStatus.NO_CALLBACK)
                 )
-                socket_send(client, ack_bytes)
+                send_response(ack_bytes)
                 self._log_event(
                     address,
-                    EventType.TRANSPORT_SEND_LEN,
+                    TraceEvent.TRANSPORT_SEND_LEN,
                     request,
                     bytes=FRAME_HEADER_SIZE,
                     frame_bytes=len(ack_bytes),
@@ -297,7 +319,7 @@ class Server:
                 )
                 self._log_event(
                     address,
-                    EventType.TRANSPORT_SEND_BODY,
+                    TraceEvent.TRANSPORT_SEND_BODY,
                     request,
                     bytes=len(ack_bytes),
                     target=format_endpoint(address),
@@ -309,7 +331,7 @@ class Server:
 
             self._log_event(
                 address,
-                EventType.DONE,
+                TraceEvent.DONE,
                 request,
                 stage="result",
                 status="ok",
@@ -320,10 +342,10 @@ class Server:
             )
 
             response_bytes = pickle.dumps((Response(request.tag, message), status))
-            socket_send(client, response_bytes)
+            send_response(response_bytes)
             self._log_event(
                 address,
-                EventType.TRANSPORT_SEND_LEN,
+                TraceEvent.TRANSPORT_SEND_LEN,
                 request,
                 bytes=FRAME_HEADER_SIZE,
                 frame_bytes=len(response_bytes),
@@ -331,7 +353,7 @@ class Server:
             )
             self._log_event(
                 address,
-                EventType.TRANSPORT_SEND_BODY,
+                TraceEvent.TRANSPORT_SEND_BODY,
                 request,
                 bytes=len(response_bytes),
                 target=format_endpoint(address),
@@ -344,11 +366,11 @@ class Server:
             pending_requests, pending_callbacks = self._counts()
             self._log_event(
                 address,
-                EventType.TIMEOUT,
+                TraceEvent.TIMEOUT,
                 request,
                 stage="waiting_result",
                 target="async_exec",
-                timeout_s=int(self._timeout),
+                timeout_s=self._timeout,
                 elapsed_s=f"{elapsed_s:.3f}",
                 callback=callback_type,
                 callback_dump=callback_dump,
@@ -356,12 +378,12 @@ class Server:
                 pending_callbacks=pending_callbacks,
                 note="AsyncExec did not receive result from gdb main thread",
             )
-            error_msg = (
-                f"Timeout after {elapsed_s:.1f}s: AsyncExec did not receive result"
+            error_msg = RemoteError(
+                "TimeoutError", f"Server waited {elapsed_s:.1f}s for the GDB result"
             )
             try:
                 error_bytes = pickle.dumps((Response(request.tag, error_msg), status))
-                socket_send(client, error_bytes)
+                send_response(error_bytes)
             except Exception:
                 # Avoid stderr output in GDB environment
                 pass
@@ -372,7 +394,7 @@ class Server:
             # when the server runs inside GDB.
             self._log_event(
                 address,
-                EventType.ERROR,
+                TraceEvent.ERROR,
                 request,
                 stage="dispatch",
                 status="error",
@@ -383,13 +405,21 @@ class Server:
             try:
                 error_msg = f"Error: {str(e)}"
                 error_bytes = pickle.dumps((Response(request.tag, error_msg), status))
-                socket_send(client, error_bytes)
+                send_response(error_bytes)
             except Exception:
                 # Avoid stderr output in GDB environment
                 pass
             self._complete_request(request)
 
     def _process_requests(self, client: socket.socket, address: Tuple[str, int]):
+        # All workers for this connection share one writer. sendall() may
+        # require multiple writes, so hold the lock for the entire frame.
+        send_lock = threading.Lock()
+
+        def send_response(data: bytes) -> None:
+            with send_lock:
+                socket_send(client, data)
+
         while self.running:
             try:
                 try:
@@ -414,7 +444,7 @@ class Server:
                     response = pickle.dumps(
                         (Response(0, message), PacketStatus.PYTHON_VERSION_MISMATCH)
                     )
-                    socket_send(client, response)
+                    send_response(response)
                     continue
 
                 ctx = self._unpack_payload(payload)
@@ -422,7 +452,7 @@ class Server:
 
                 self._log_event(
                     address,
-                    EventType.TRANSPORT_RECV_LEN,
+                    TraceEvent.TRANSPORT_RECV_LEN,
                     ctx.request,
                     bytes=FRAME_HEADER_SIZE,
                     frame_bytes=len(data_bytes),
@@ -430,14 +460,14 @@ class Server:
                 )
                 self._log_event(
                     address,
-                    EventType.TRANSPORT_RECV_BODY,
+                    TraceEvent.TRANSPORT_RECV_BODY,
                     ctx.request,
                     bytes=len(data_bytes),
                     source=format_endpoint(address),
                 )
                 self._log_event(
                     address,
-                    EventType.RECV,
+                    TraceEvent.RECV,
                     ctx.request,
                     type=ctx.request.__class__.__name__,
                     dump=ctx.request.dump(),
@@ -453,7 +483,7 @@ class Server:
 
                 GdbThread(
                     target=self._process_requests_core,
-                    args=(client, address, ctx),
+                    args=(send_response, address, ctx),
                     daemon=True,
                 ).start()
 
@@ -467,7 +497,7 @@ class Server:
 
         try:
             client.close()
-            self._log_event(address, EventType.DISCONNECT)
+            self._log_event(address, TraceEvent.DISCONNECT)
             with self.clients_lock:
                 self.clients.pop(address, None)
             with self._state_lock:
@@ -480,7 +510,7 @@ class Server:
             for address, client in self.clients.items():
                 try:
                     client.close()
-                    self._log_event(address, EventType.DISCONNECT)
+                    self._log_event(address, TraceEvent.DISCONNECT)
                 except Exception as e:
                     self._logger.error(f"Error closing client socket {address}: {e}")
             self.clients.clear()

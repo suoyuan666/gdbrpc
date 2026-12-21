@@ -32,7 +32,7 @@ def main():
     parser.add_argument("--host", default="localhost", help="Server host")
     parser.add_argument("--port", type=int, default=20819, help="Server port")
     parser.add_argument(
-        "--timeout", type=float, default=300, help="RPC timeout in seconds"
+        "--timeout", type=float, help="RPC timeout in seconds (default: unlimited)"
     )
     command = parser.add_mutually_exclusive_group()
     command.add_argument(
@@ -59,7 +59,7 @@ def main():
     if args.file is not None:
         return run_script(args.host, args.port, args.file, args.wait, args.timeout)
 
-    client = gdbrpc.ClientCLI(args.host, args.port)
+    client = gdbrpc.ClientCLI(args.host, args.port, timeout=args.timeout)
     client.start()
     return 0
 

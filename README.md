@@ -15,6 +15,7 @@ A Python-based RPC (Remote Procedure Call) framework for GDB (GNU Debugger) that
         - [From PyPI](#from-pypi)
         - [From Source](#from-source)
     - [Requirements](#requirements)
+    - [Running Tests](#running-tests)
     - [Quick Start](#quick-start)
         - [Starting the GDB Server](#starting-the-gdb-server)
         - [Using the Python Client](#using-the-python-client)
@@ -67,6 +68,15 @@ pip install -e .
 - Python >= 3.10
 - GDB with Python support
 - cloudpickle >= 0.0.0
+- psutil
+
+## Running Tests
+
+You can run the unit tests with uv from the repository root.
+
+```bash
+uv run python -m unittest discover -s gdbrpc/tests -v
+```
 
 ## Quick Start
 
@@ -173,6 +183,54 @@ A waiting script must unregister its GDB callback before calling `emit`.
 One CLI invocation receives one emitted value; continuous event streaming is
 not supported.
 
+## Monitoring GDB from a Python script
+
+The client, server and CLI wait indefinitely by default. Set `Client(timeout=60)`,
+`call(..., timeout=60)` or CLI `--timeout 60` to limit a wait. Passing `None` to
+`call` inherits the client setting. Reload the server in GDB when upgrading.
+Older servers still enforce their own timeout.
+
+With the gdbrpc server running in a local GDB session, save this script as
+`monitor.py` and run `python monitor.py <gdb-pid>`. Use the PID of GDB itself.
+The script prints status updates while waiting for all thread backtraces, then
+prints the result.
+
+```python
+import sys
+
+import gdbrpc
+
+gdb_pid = int(sys.argv[1])
+client = gdbrpc.Client(monitor=gdb_pid)
+if not client.connect():
+    raise ConnectionError("GDB RPC unavailable")
+try:
+    request = gdbrpc.GdbCommand("thread apply all bt")
+    print(client.call(request, on_status=print))
+finally:
+    client.disconnect()
+```
+
+- If your script starts GDB with `subprocess.Popen`, you can pass the returned
+  handle as `monitor=gdb_process`. A server log path or a `GDBMonitor` also works.
+  Combine sources with `monitor=gdbrpc.GDBMonitor(process=gdb_process, log_path=server_log)`.
+  Linux counters require a shared PID namespace. Request phases require the current
+  structured INFO server log (`gdbrpc_server-*-pid*.log`, excluding `-human-`).
+- While waiting, the caller samples every second by default. A reply wakes it
+  immediately. No explicit start is needed. Status includes `elapsed`, `phase`,
+  `execution_time` (estimated from local log timestamps), `diagnosis`, `activity`,
+  `inactive_for` and `snapshot`. Missing observations yield `None` or `UNKNOWN`.
+  CPU or I/O activity cannot establish request progress. Silence cannot establish deadlock.
+- A true `stop_when` raises `concurrent.futures.CancelledError`. An explicit wait
+  deadline raises `TimeoutError`. Both abandon only the local wait. GDB may keep
+  running the command. Observed exit or PID reuse raises `ChildProcessError`.
+  A disconnect detected first raises `RemoteError("ConnectionError", ...)`.
+  Keep callbacks short. With a `PostRequest`, monitoring covers the ACK wait.
+  Use `callback.finish` for the subsequent result.
+- For independent monitoring, poll `monitor.sample()` or register `on_sample(callback)`
+  or `on_change(callback)` and run a background sampler using `with monitor:`.
+  The default history holds 60 snapshots and the log reader tracks the last 256 requests.
+
 ## TODO
 
 - [ ] make the CLI provide the same experience as the gdb CLI
@@ -211,14 +269,14 @@ not supported.
 
 ### Client
 
-#### `Client(host="localhost", port=20819, logLevel=logging.INFO)`
+#### `Client(host="localhost", port=20819, log_level=logging.INFO, timeout=None, monitor=None)`
 
 Create a new client instance.
 
 **Parameters:**
 - `host` (str): Server hostname or IP address (default: "localhost")
 - `port` (int): Server port number (default: 20819)
-- `logLevel` (int): Logging level (default: logging.INFO)
+- `log_level` (int): Logging level (default: logging.INFO)
 
 #### `connect() -> bool`
 
@@ -226,14 +284,14 @@ Establish connection to the GDB server.
 
 **Returns:** `True` if connection successful, `False` otherwise
 
-#### `call(request: Request, post_request: Optional[PostRequest] = None, timeout: float = 300) -> Any`
+#### `call(request: Request, post_request: Optional[PostRequest] = None, timeout=None, *, on_status=None, stop_when=None) -> Any`
 
 Send a request to the GDB server and receive response.
 
 **Parameters:**
 - `request` (Request): Request object to send (typically `ShellExec` for executing commands)
 - `post_request` (Optional[PostRequest]): Optional callback request for async handling
-- `timeout` (float): Request timeout in seconds (default: 300)
+- `timeout` (float): Response wait in seconds (inherits the client setting by default)
 
 **Returns:** Response payload from the server
 
